@@ -37,7 +37,7 @@ export class DarkModeFeature extends Feature {
             const themeVariant =
                 (stored.dark_mode_theme as string) === 'midnight' ? 'midnight' : 'slate';
 
-            this.mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+            this.mediaQuery ??= window.matchMedia('(prefers-color-scheme: dark)');
 
             const shouldBeDark = isEnabled && (!isSystem || this.mediaQuery.matches);
             document.documentElement.classList.toggle('sv-dark', shouldBeDark);

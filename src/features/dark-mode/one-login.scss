@@ -1,0 +1,54 @@
+@use '@/styles/theme';
+
+@media screen {
+  html.sv-dark {
+    color-scheme: dark;
+    background-color: var(--sv-bg-base);
+    color: var(--sv-text-main);
+
+    #kt_body {
+      background-color: var(--sv-bg-base);
+      box-shadow: inset 0 0 0 100vmax rgb(0 0 0 / 45%);
+      color: var(--sv-text-main);
+    }
+
+    #kt_app_root .bg-body {
+      background-color: var(--sv-bg-surface) !important;
+    }
+
+    #frmMain :is(.text-gray-1000, .text-gray-900) {
+      color: var(--sv-text-head) !important;
+    }
+
+    #frmMain .form-control {
+      background-color: var(--sv-bg-base) !important;
+      border-color: var(--sv-border-hover);
+      color: var(--sv-text-head);
+
+      &::placeholder {
+        color: var(--sv-text-muted);
+      }
+
+      &:focus {
+        border-color: var(--sv-link);
+      }
+    }
+
+    #frmMain .link-primary {
+      color: var(--sv-link) !important;
+
+      &:hover {
+        color: var(--sv-link-hover) !important;
+      }
+    }
+
+    #frmMain .text-danger {
+      color: #fda4af !important;
+    }
+
+    #frmMain .form-text,
+    #kt_app_root .copyright-footer {
+      color: var(--sv-text-muted);
+    }
+  }
+}
