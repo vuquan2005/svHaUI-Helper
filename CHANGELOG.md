@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.9.0](https://github.com/vuquan2005/svHaUI-Helper/compare/v3.8.0...v3.9.0) (2026-12-31)
+
+
+### Features
+
+* add other domain and one haui captcha ([#165](https://github.com/vuquan2005/svHaUI-Helper/issues/165)) ([8eda52f](https://github.com/vuquan2005/svHaUI-Helper/commit/8eda52f7e7ac8bbc437eb0b9e58d52faff90af82))
+
 ## [3.8.0](https://github.com/vuquan2005/svHaUI-Helper/compare/v3.7.0...v3.8.0) (2026-11-11)
 
 
