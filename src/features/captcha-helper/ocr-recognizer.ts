@@ -17,6 +17,8 @@ export interface OcrRecognizerOptions {
     };
     /** Optional ONNX model URL override */
     modelUrl?: string;
+    /** Optional character dictionary in the model's class order, excluding the CTC blank */
+    charDict?: readonly string[];
 }
 
 /**
@@ -27,11 +29,13 @@ export class OcrRecognizer {
     private session: ort.InferenceSession | null = null;
     private log: OcrRecognizerOptions['log'];
     private modelUrl: string;
+    private readonly charDict: readonly string[];
     private initializing: Promise<void> | null = null;
 
     constructor(options: OcrRecognizerOptions) {
         this.log = options.log;
         this.modelUrl = options.modelUrl || DEFAULT_MODEL_PATH;
+        this.charDict = options.charDict ?? CHARACTER_DICT;
     }
 
     /**
@@ -110,12 +114,12 @@ export class OcrRecognizer {
             const numClasses = Number(dims[2]);
             const logits = outputTensor.data as Float32Array;
 
-            const text = ctcDecode(logits, numFrames, numClasses, CHARACTER_DICT);
-            this.log.d('PP-OCRv4 raw recognized text:', text);
+            const text = ctcDecode(logits, numFrames, numClasses, this.charDict);
+            this.log.d('Raw recognized text:', text);
 
             return text;
         } catch (error) {
-            this.log.e('PP-OCRv4 ONNX recognition failed:', error);
+            this.log.e('ONNX recognition failed:', error);
             return '';
         } finally {
             inputTensor?.dispose();

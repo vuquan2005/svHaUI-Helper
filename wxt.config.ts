@@ -35,7 +35,7 @@ export default defineConfig({
                     { id: 'block-chat', enabled: false, path: 'rules/block-chat.json' },
                 ],
             },
-            host_permissions: ['https://sv.haui.edu.vn/*'],
+            host_permissions: ['https://*.haui.edu.vn/*'],
             web_accessible_resources: [
                 {
                     resources: ['icon/32.png'],
