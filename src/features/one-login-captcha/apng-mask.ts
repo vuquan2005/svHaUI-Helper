@@ -14,9 +14,19 @@ export interface MaskOptions {
     background?: MaskBackground;
 }
 
-export interface MountCaptchaContrastOptions extends MaskOptions {
-    selector?: string;
+export interface MergedMaskOptions {
+    mergedHeight?: number;
+    glyphGap?: number;
+}
+
+export interface BuildMaskOptions extends MaskOptions {
     signal?: AbortSignal;
+    merged?: false | MergedMaskOptions;
+    requireAllSlots?: boolean;
+}
+
+export interface MountCaptchaContrastOptions extends BuildMaskOptions {
+    selector?: string;
 }
 
 interface ApngFrameMeta {
@@ -42,6 +52,7 @@ interface DecodedFrames {
 }
 
 const PNG_SIG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+const CHUNK_TYPE_ENCODER = new TextEncoder();
 const SLOT_COUNT = 5;
 const NEIGHBORS: ReadonlyArray<Pixel> = [
     [-1, -1],
@@ -62,43 +73,33 @@ for (let i = 0; i < 256; i++) {
     CRC_TABLE[i] = c >>> 0;
 }
 
-function crc32(typeBytes: Uint8Array, data: Uint8Array): number {
+function crc32(bytes: Uint8Array): number {
     let c = 0xffffffff;
-    for (let i = 0; i < typeBytes.length; i++) {
-        c = CRC_TABLE[(c ^ typeBytes[i]) & 0xff] ^ (c >>> 8);
-    }
-    for (let i = 0; i < data.length; i++) {
-        c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+    for (const byte of bytes) {
+        c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
     }
     return (c ^ 0xffffffff) >>> 0;
 }
 
 function makeChunk(type: string, data: Uint8Array): Uint8Array {
-    const typeBytes = new TextEncoder().encode(type);
     const out = new Uint8Array(12 + data.length);
     const view = new DataView(out.buffer);
     view.setUint32(0, data.length, false);
-    out.set(typeBytes, 4);
+    out.set(CHUNK_TYPE_ENCODER.encode(type), 4);
     out.set(data, 8);
-    view.setUint32(8 + data.length, crc32(typeBytes, data), false);
+    view.setUint32(8 + data.length, crc32(out.subarray(4, -4)), false);
     return out;
 }
 
-function concatBytes(parts: Uint8Array[]): Uint8Array {
-    const total = parts.reduce((sum, p) => sum + p.length, 0);
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const p of parts) {
-        out.set(p, offset);
-        offset += p.length;
-    }
-    return out;
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    return copy.buffer;
+function createCanvasContext(
+    width: number,
+    height: number,
+    settings?: CanvasRenderingContext2DSettings
+): CanvasRenderingContext2D | null {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    return canvas.getContext('2d', settings);
 }
 
 function readPngChunks(bytes: Uint8Array): PngChunk[] {
@@ -136,14 +137,20 @@ function buildFramePng(
     ihdrView.setUint32(0, frame.width, false);
     ihdrView.setUint32(4, frame.height, false);
 
-    const parts: Uint8Array[] = [
+    const parts = [
         PNG_SIG,
         makeChunk('IHDR', ihdrData),
         ...headerChunks,
         ...frame.dataChunks.map((d) => makeChunk('IDAT', d)),
         makeChunk('IEND', new Uint8Array(0)),
     ];
-    return new Blob([toArrayBuffer(concatBytes(parts))], { type: 'image/png' });
+    const png = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+        png.set(part, offset);
+        offset += part.length;
+    }
+    return new Blob([png], { type: 'image/png' });
 }
 
 export async function decodeApngFrames(url: string, signal?: AbortSignal): Promise<DecodedFrames> {
@@ -162,23 +169,17 @@ export async function decodeApngFrames(url: string, signal?: AbortSignal): Promi
     const ihdrView = new DataView(ihdr.data.buffer, ihdr.data.byteOffset, ihdr.data.byteLength);
     const width = ihdrView.getUint32(0, false);
     const height = ihdrView.getUint32(4, false);
-    const hasActl = chunks.some((c) => c.type === 'acTL');
+    const ctx = createCanvasContext(width, height, { willReadFrequently: true });
+    if (!ctx) throw new Error('Missing 2D canvas context');
 
     // PNG tĩnh bình thường -> decode thẳng 1 frame
-    if (!hasActl) {
-        const bitmap = await createImageBitmap(
-            new Blob([toArrayBuffer(bytes)], { type: 'image/png' })
-        );
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
+    if (!chunks.some((chunk) => chunk.type === 'acTL')) {
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+        try {
+            ctx.drawImage(bitmap, 0, 0);
+        } finally {
             bitmap.close();
-            throw new Error('Missing 2D canvas context');
         }
-        ctx.drawImage(bitmap, 0, 0);
-        bitmap.close();
         return { width, height, frames: [ctx.getImageData(0, 0, width, height)] };
     }
 
@@ -186,13 +187,11 @@ export async function decodeApngFrames(url: string, signal?: AbortSignal): Promi
     const headerChunks: Uint8Array[] = [];
     const framesMeta: ApngFrameMeta[] = [];
     let currentFrame: ApngFrameMeta | null = null;
-    let seenFctl = false;
 
     for (const chunk of chunks) {
         if (chunk.type === 'IHDR' || chunk.type === 'acTL' || chunk.type === 'IEND') continue;
 
         if (chunk.type === 'fcTL') {
-            seenFctl = true;
             const v = new DataView(chunk.data.buffer, chunk.data.byteOffset, chunk.data.byteLength);
             currentFrame = {
                 width: v.getUint32(4, false),
@@ -209,9 +208,7 @@ export async function decodeApngFrames(url: string, signal?: AbortSignal): Promi
 
         if (chunk.type === 'IDAT') {
             // Nếu IDAT xuất hiện trước fcTL đầu tiên -> đây là default_image (ảnh xem trước), bỏ qua giống Python --merge
-            if (seenFctl && currentFrame) {
-                currentFrame.dataChunks.push(chunk.data);
-            }
+            currentFrame?.dataChunks.push(chunk.data);
             continue;
         }
 
@@ -223,16 +220,10 @@ export async function decodeApngFrames(url: string, signal?: AbortSignal): Promi
             continue;
         }
 
-        if (!seenFctl) {
+        if (!currentFrame) {
             headerChunks.push(chunk.raw);
         }
     }
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Missing 2D canvas context');
 
     const frames: ImageData[] = [];
 
@@ -241,20 +232,20 @@ export async function decodeApngFrames(url: string, signal?: AbortSignal): Promi
         if (meta.dataChunks.length === 0) continue;
         const prevSnapshot = meta.disposeOp === 2 ? ctx.getImageData(0, 0, width, height) : null;
 
-        const blob = buildFramePng(ihdr.data, headerChunks, meta);
-        const bitmap = await createImageBitmap(blob);
-
-        if (meta.blendOp === 0) {
-            ctx.clearRect(meta.xOffset, meta.yOffset, meta.width, meta.height);
+        const { xOffset, yOffset, width: frameWidth, height: frameHeight } = meta;
+        const bitmap = await createImageBitmap(buildFramePng(ihdr.data, headerChunks, meta));
+        try {
+            if (meta.blendOp === 0) ctx.clearRect(xOffset, yOffset, frameWidth, frameHeight);
+            ctx.drawImage(bitmap, xOffset, yOffset, frameWidth, frameHeight);
+        } finally {
+            bitmap.close();
         }
-        ctx.drawImage(bitmap, meta.xOffset, meta.yOffset, meta.width, meta.height);
-        bitmap.close();
 
         frames.push(ctx.getImageData(0, 0, width, height));
 
         if (meta.disposeOp === 1) {
-            ctx.clearRect(meta.xOffset, meta.yOffset, meta.width, meta.height);
-        } else if (meta.disposeOp === 2 && prevSnapshot) {
+            ctx.clearRect(xOffset, yOffset, frameWidth, frameHeight);
+        } else if (prevSnapshot) {
             ctx.putImageData(prevSnapshot, 0, 0);
         }
     }
@@ -312,30 +303,32 @@ export function analyzeFrame(
         mask = morphFilter(mask, width, height, closing, 'min');
     }
 
-    const visited = new Uint8Array(width * height);
     const slotWidth = width / SLOT_COUNT;
     const candidates = new Map<number, Candidate>();
 
     for (let start = 0; start < mask.length; start++) {
-        if (!mask[start] || visited[start]) continue;
+        if (!mask[start]) continue;
 
         const pixels: Pixel[] = [];
         const stack = [start];
-        visited[start] = 1;
+        // Xóa điểm ảnh đã đưa vào stack để không duyệt lại.
+        mask[start] = 0;
+        let sumX = 0;
 
         while (stack.length > 0) {
             const idx = stack.pop()!;
             const x = idx % width;
             const y = (idx - x) / width;
             pixels.push([x, y]);
+            sumX += x;
 
             for (const [dx, dy] of NEIGHBORS) {
                 const nx = x + dx;
                 const ny = y + dy;
                 if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
                 const nIdx = ny * width + nx;
-                if (!visited[nIdx] && mask[nIdx]) {
-                    visited[nIdx] = 1;
+                if (mask[nIdx]) {
+                    mask[nIdx] = 0;
                     stack.push(nIdx);
                 }
             }
@@ -344,7 +337,7 @@ export function analyzeFrame(
         const area = pixels.length;
         if (area < minArea) continue;
 
-        const centerX = pixels.reduce((sum, [x]) => sum + x, 0) / area;
+        const centerX = sumX / area;
         const slot = Math.min(SLOT_COUNT - 1, Math.max(0, Math.floor(centerX / slotWidth)));
         const slotCenter = (slot + 0.5) * slotWidth;
         const distance = Math.abs(centerX - slotCenter) / slotWidth;
@@ -365,20 +358,15 @@ export function renderMaskCanvas(
     candidates: Map<number, Candidate>,
     background: MaskBackground = 'transparent'
 ): HTMLCanvasElement | null {
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
+    const ctx = createCanvasContext(width, height);
     if (!ctx) return null;
 
     const out = ctx.createImageData(width, height);
-    if (background === 'black' || background === 'white') {
-        const fill = background === 'white' ? 255 : 0;
-        for (let i = 0; i < out.data.length; i += 4) {
-            out.data[i] = fill;
-            out.data[i + 1] = fill;
-            out.data[i + 2] = fill;
-            out.data[i + 3] = 255;
+    if (background === 'white') {
+        out.data.fill(255);
+    } else if (background === 'black') {
+        for (let i = 3; i < out.data.length; i += 4) {
+            out.data[i] = 255;
         }
     }
 
@@ -393,58 +381,7 @@ export function renderMaskCanvas(
     }
 
     ctx.putImageData(out, 0, 0);
-    return canvas;
-}
-
-export async function buildCaptchaMaskCanvas(
-    image: HTMLImageElement,
-    options: MaskOptions & { signal?: AbortSignal } = {}
-): Promise<HTMLCanvasElement | null> {
-    const threshold = options.threshold ?? 115;
-    const minArea = options.minArea ?? 35;
-    const closing = options.closing ?? 3;
-    const background = options.background ?? 'transparent';
-    const src = image.dataset.origSrc || image.currentSrc || image.src;
-    if (!src) return null;
-
-    const mergeCandidates = (frames: ImageData[]) => {
-        const best = new Map<number, Candidate>();
-        for (const frame of frames) {
-            const candidates = analyzeFrame(frame, threshold, minArea, closing);
-            for (const [slot, candidate] of candidates) {
-                const current = best.get(slot);
-                if (!current || candidate.score > current.score) {
-                    best.set(slot, candidate);
-                }
-            }
-        }
-        return best;
-    };
-
-    try {
-        const { width, height, frames } = await decodeApngFrames(src, options.signal);
-        if (options.signal?.aborted || frames.length === 0) return null;
-        return renderMaskCanvas(width, height, mergeCandidates(frames), background);
-    } catch {
-        if (options.signal?.aborted || !image.naturalWidth || !image.naturalHeight) return null;
-        const canvas = document.createElement('canvas');
-        canvas.width = image.naturalWidth;
-        canvas.height = image.naturalHeight;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return null;
-        try {
-            ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-            const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            return renderMaskCanvas(
-                canvas.width,
-                canvas.height,
-                mergeCandidates([frame]),
-                background
-            );
-        } catch {
-            return null;
-        }
-    }
+    return ctx.canvas;
 }
 
 export function mountCaptchaContrast(options: MountCaptchaContrastOptions = {}): () => void {
@@ -489,6 +426,8 @@ export function mountCaptchaContrast(options: MountCaptchaContrastOptions = {}):
             minArea: options.minArea,
             closing: options.closing,
             background: options.background ?? 'black',
+            merged: options.merged,
+            requireAllSlots: options.requireAllSlots,
             signal: controller.signal,
         });
         if (
@@ -523,4 +462,139 @@ export function mountCaptchaContrast(options: MountCaptchaContrastOptions = {}):
     };
     options.signal?.addEventListener('abort', cleanup, { once: true });
     return cleanup;
+}
+
+export function renderMergedMaskCanvas(
+    width: number,
+    height: number,
+    candidates: Map<number, Candidate>,
+    options: MergedMaskOptions = {}
+): HTMLCanvasElement | null {
+    const mergedHeight = options.mergedHeight ?? 48;
+    const glyphGap = options.glyphGap ?? 8;
+
+    const glyphBoxes: Array<{
+        minX: number;
+        width: number;
+        pixels: Pixel[];
+    }> = [];
+
+    let globalTop = Infinity;
+    let globalBottom = -Infinity;
+
+    for (const [, { pixels }] of [...candidates].sort(([a], [b]) => a - b)) {
+        if (pixels.length === 0) continue;
+
+        let minX = width;
+        let minY = height;
+        let maxX = -1;
+        let maxY = -1;
+        for (const [x, y] of pixels) {
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+        }
+        if (maxX < minX || maxY < minY) continue;
+
+        globalTop = Math.min(globalTop, minY);
+        globalBottom = Math.max(globalBottom, maxY + 1);
+        glyphBoxes.push({ minX, width: maxX - minX + 1, pixels });
+    }
+
+    if (glyphBoxes.length === 0 || globalBottom <= globalTop) return null;
+
+    const glyphHeight = globalBottom - globalTop;
+    const scale = mergedHeight / glyphHeight;
+    const scaledGlyphs: Array<{ canvas: HTMLCanvasElement; targetWidth: number }> = [];
+
+    for (const { minX, width: glyphWidth, pixels } of glyphBoxes) {
+        const srcCtx = createCanvasContext(glyphWidth, glyphHeight);
+        if (!srcCtx) return null;
+
+        const imgData = srcCtx.createImageData(glyphWidth, glyphHeight);
+        for (const [x, y] of pixels) {
+            const lx = x - minX;
+            const ly = y - globalTop;
+            if (lx < 0 || lx >= glyphWidth || ly < 0 || ly >= glyphHeight) continue;
+            const offset = (ly * glyphWidth + lx) * 4;
+            imgData.data[offset] = 255;
+            imgData.data[offset + 1] = 255;
+            imgData.data[offset + 2] = 255;
+            imgData.data[offset + 3] = 255;
+        }
+        srcCtx.putImageData(imgData, 0, 0);
+
+        const targetWidth = Math.max(1, Math.round(glyphWidth * scale));
+        const dstCtx = createCanvasContext(targetWidth, mergedHeight);
+        if (!dstCtx) return null;
+
+        dstCtx.imageSmoothingEnabled = false;
+        dstCtx.drawImage(srcCtx.canvas, 0, 0, targetWidth, mergedHeight);
+        scaledGlyphs.push({ canvas: dstCtx.canvas, targetWidth });
+    }
+
+    const totalWidth =
+        scaledGlyphs.reduce((sum, glyph) => sum + glyph.targetWidth, 0) +
+        glyphGap * (scaledGlyphs.length - 1);
+
+    const outCtx = createCanvasContext(totalWidth, mergedHeight);
+    if (!outCtx) return null;
+
+    outCtx.fillStyle = '#000000';
+    outCtx.fillRect(0, 0, totalWidth, mergedHeight);
+
+    let cursorX = 0;
+    for (const { canvas, targetWidth } of scaledGlyphs) {
+        outCtx.drawImage(canvas, cursorX, 0);
+        cursorX += targetWidth + glyphGap;
+    }
+
+    return outCtx.canvas;
+}
+
+export async function buildCaptchaMaskCanvas(
+    image: HTMLImageElement,
+    options: BuildMaskOptions = {}
+): Promise<HTMLCanvasElement | null> {
+    const threshold = options.threshold ?? 115;
+    const minArea = options.minArea ?? 35;
+    const closing = options.closing ?? 3;
+    const background = options.background ?? 'transparent';
+    const src = image.dataset.origSrc || image.currentSrc || image.src;
+    if (!src) return null;
+
+    const renderFrames = ({ width, height, frames }: DecodedFrames) => {
+        const best = new Map<number, Candidate>();
+        for (const frame of frames) {
+            for (const [slot, candidate] of analyzeFrame(frame, threshold, minArea, closing)) {
+                const current = best.get(slot);
+                if (!current || candidate.score > current.score) {
+                    best.set(slot, candidate);
+                }
+            }
+        }
+        if (options.merged) {
+            if (options.requireAllSlots && best.size < SLOT_COUNT) return null;
+            return renderMergedMaskCanvas(width, height, best, options.merged);
+        }
+        return renderMaskCanvas(width, height, best, background);
+    };
+
+    try {
+        const decoded = await decodeApngFrames(src, options.signal);
+        if (options.signal?.aborted || decoded.frames.length === 0) return null;
+        return renderFrames(decoded);
+    } catch {
+        const { naturalWidth: width, naturalHeight: height } = image;
+        if (options.signal?.aborted || !width || !height) return null;
+        const ctx = createCanvasContext(width, height, { willReadFrequently: true });
+        if (!ctx) return null;
+        try {
+            ctx.drawImage(image, 0, 0, width, height);
+            return renderFrames({ width, height, frames: [ctx.getImageData(0, 0, width, height)] });
+        } catch {
+            return null;
+        }
+    }
 }
